@@ -23,17 +23,31 @@
 */
 
 /*  internal requirements  */
+import fs                  from "node:fs"
 import path                from "node:path"
+
+/*  external requirements  */
+import chalk               from "chalk"
 
 /*  own requirements  */
 import {
-    info, git, gitOK
+    info, git, gitOK, exists, quote
 } from "./vcs-util-base.js"
-import { hasUnmerged }     from "./vcs-util-repo.js"
+import {
+    hasUnmerged, operation
+} from "./vcs-util-repo.js"
+import {
+    type Escalation,
+    hasMarkers
+} from "./vcs-util-conflict.js"
 import {
     type Resolution,
-    resolveConflicts, resolveAndContinue
+    resolveConflicts, resolveAndContinue, report
 } from "./vcs-util-resolve.js"
+
+/*  type definitions  */
+export type SyncState   = { mode: "rebase" | "stash", stash: string, resolution: Resolution }
+export type SyncPending = { mode: "rebase" | "stash", rebasing: boolean, unmerged: string[], stash: string, resolution: Resolution }
 
 /*  rebase a worktree onto its parent branch, resolving conflicts  */
 export const rebase = async (dir: string, parent: string, safe: boolean): Promise<Resolution | null> => {
@@ -96,5 +110,99 @@ export const stashPop = async (dir: string, safe: boolean): Promise<Resolution |
     }
     info(`uncommitted changes of worktree "${path.basename(dir)}" restored`)
     return null
+}
+
+/*  determine the file persisting the state of a pending synchronization of a worktree  */
+const syncStateFile = async (dir: string) =>
+    path.join(await gitOK(dir, [ "rev-parse", "--absolute-git-dir" ], "determine the Git directory of the worktree"), "vcs-sync.json")
+
+/*  persist the state of a pending synchronization of a worktree  */
+export const syncStateSave = async (dir: string, state: SyncState) => {
+    await fs.promises.writeFile(await syncStateFile(dir), JSON.stringify(state, null, 4) + "\n", "utf8")
+}
+
+/*  determine the still open parts of a pending synchronization of a worktree
+    (or null, removing its persisted state, if nothing is pending anymore)  */
+export const syncPending = async (dir: string): Promise<SyncPending | null> => {
+    const file  = await syncStateFile(dir)
+    const state = await fs.promises.readFile(file, "utf8").then((data) => JSON.parse(data) as SyncState, () => null)
+    if (state === null)
+        return null
+    const root     = await gitOK(dir, [ "rev-parse", "--show-toplevel" ], "determine the root directory of the worktree")
+    const unmerged = (await gitOK(dir, [ "diff", "--name-only", "-z", "--diff-filter=U" ], "list unmerged files"))
+        .split("\0").filter((f) => f !== "")
+    const escalations: Escalation[] = []
+    for (const e of state.resolution.escalations)
+        if (unmerged.includes(e.file) || (await hasMarkers(path.join(root, e.file))))
+            escalations.push(e)
+    const rebasing = state.mode === "rebase" && (await operation(dir)) === "rebase"
+    const stashes  = state.stash !== "" ? (await gitOK(dir, [ "stash", "list", "--format=%H" ], "list the stashes")).split("\n") : []
+    const index    = stashes.indexOf(state.stash)
+    const stash    = index >= 0 ? `stash@{${index}}` : ""
+    if (!rebasing && unmerged.length === 0 && escalations.length === 0 && stash === "") {
+        await fs.promises.rm(file, { force: true })
+        return null
+    }
+    return { mode: state.mode, rebasing, unmerged, stash, resolution: { ...state.resolution, escalations } }
+}
+
+/*  output the still escalated conflicts and hints on the expected next steps
+    of a pending synchronization of a worktree (after the rebase or after the
+    restoration of the stashed changes)  */
+export const syncHint = async (p: SyncPending, message: string) => {
+    await report(p.resolution)
+    info(message)
+    const files = [ ...new Map(p.resolution.escalations.map((e) => [ e.file, e.kind ])) ]
+    const list  = files.map(([ file ]) => quote(file)).join(" ")
+    const steps: [ string, ...string[] ][] = []
+    if (files.length > 0) {
+        if (p.rebasing)
+            steps.push([ "inspect the changes of the replayed commit", `git show REBASE_HEAD -- ${list}` ])
+        else if (p.mode === "stash" && p.stash !== "")
+            steps.push([ "inspect the stashed changes", `git diff ${p.stash}^1 ${p.stash} -- ${list}` ])
+        for (const [ file, kind ] of files) {
+            const f = quote(file)
+            if (kind === "modify/delete")
+                steps.push([ `keep or delete "${file}"`,
+                    `git add -- ${f}  # keep`,
+                    `git rm -- ${f}   # delete` ])
+            else if (kind === "binary")
+                steps.push([ `take one side of "${file}"`,
+                    `git checkout --ours -- ${f} && git add -- ${f}    # take ours`,
+                    `git checkout --theirs -- ${f} && git add -- ${f}  # take theirs` ])
+            else if (kind === "content")
+                steps.push([ `edit the conflict markers in "${file}" and stage it`, `git add -- ${f}` ])
+            else
+                steps.push([ `resolve "${file}" (${kind}) and stage it`, `git add -- ${f}` ])
+        }
+    }
+    const ref = p.stash !== "" && p.stash !== "stash@{0}" ? ` ${p.stash}` : ""
+    if (p.mode === "rebase") {
+        if (p.rebasing && files.length === 0 && p.unmerged.length > 0)
+            steps.push([ "resolve the conflicts of the continued rebase", "vcs resolve" ])
+        else if (p.rebasing) {
+            steps.push([ "continue the rebase", "git rebase --continue" ])
+            steps.push([ "resolve further conflicts of the continued rebase (if any)", "vcs resolve" ])
+        }
+        if (p.stash !== "")
+            steps.push([ "restore the stashed changes", `git stash pop${ref}` ])
+    }
+    else if (p.stash !== "") {
+        steps.push([ "unstage the restored changes", "git reset" ])
+        steps.push([ "drop the stash kept on conflicts", `git stash drop${ref}` ])
+    }
+    if (p.resolution.backupDir !== "" && (await exists(p.resolution.backupDir)))
+        steps.push([ "remove the backups", `rm -rf ${quote(p.resolution.backupDir)}` ])
+    if (steps.length > 0)
+        info("next steps:")
+    steps.forEach(([ what, ...cmds ], i) => {
+        info(`  ${i + 1}. ${what}:`)
+        for (const cmd of cmds)
+            info(`     ${chalk.blue(`$ ${cmd}`)}`)
+    })
+    if (p.rebasing) {
+        info("  or abandon the synchronization instead:")
+        info(`     ${chalk.blue(`$ git rebase --abort${p.stash !== "" ? ` && git stash pop${ref}` : ""}`)}`)
+    }
 }
 

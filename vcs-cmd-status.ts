@@ -36,6 +36,9 @@ import {
 import {
     findBasedir, worktreeDir, masterName, currentBranch, parentBranch
 } from "./vcs-util-repo.js"
+import {
+    syncPending, syncHint
+} from "./vcs-util-sync.js"
 
 /*  command: status  */
 export const commandStatus = (program: Command) => {
@@ -50,6 +53,15 @@ export const commandStatus = (program: Command) => {
             if (worktree === undefined)
                 worktree = path.basename(await gitOK(process.cwd(), [ "rev-parse", "--show-toplevel" ], "determine the worktree of the current directory"))
             const dir     = await worktreeDir(basedir, worktree)
+
+            /*  for a pending synchronization with an in-progress rebase (and hence
+                no checked-out branch), output just the hints on its next steps  */
+            const pending = await syncPending(dir)
+            const message = `synchronization of worktree "${worktree}" still pending`
+            if (pending?.rebasing) {
+                await syncHint(pending, message)
+                return
+            }
             const branch  = await currentBranch(dir)
             const parent  = await parentBranch(dir, branch).catch(async () => currentBranch(path.join(basedir, await masterName(basedir))))
             if (parent === branch)
@@ -78,6 +90,10 @@ export const commandStatus = (program: Command) => {
             const kindColor: Record<string, (s: string) => string> = { A: chalk.blue, R: chalk.red,  M: chalk.reset }
             for (const [ file, [ mark, kind ] ] of [ ...files ].sort(([ a ], [ b ]) => a < b ? -1 : 1))
                 info(`${chalk.blue("▶")} ${markColor[mark](mark)} ${chalk.blue("▷")} ${kindColor[kind](kind)}: ${file}`)
+
+            /*  output hints on the next steps of a pending synchronization  */
+            if (pending !== null)
+                await syncHint(pending, message)
         })
 }
 

@@ -118,6 +118,8 @@ $ vcs destroy  [-v <num>] [-d <basedir>] [-f] <worktree>
   A file changed in multiple ways is prefixed by its most recent change.
   For a worktree without a recorded parent branch, the branch of the
   master worktree is used as the parent branch.
+  For a still pending synchronization (see `sync`), its remaining next
+  steps are hinted, too.
 
 - `sync [-s|--safe] [<worktree>]`<br/>
   Fetch `origin`, fast-forward the parent branch, and rebase the
@@ -128,6 +130,8 @@ $ vcs destroy  [-v <num>] [-d <basedir>] [-f] <worktree>
   rebase, resolving conflicts, too. On unresolvable conflicts, the
   rebase or restoration is left in progress for manual resolution,
   and the expected next steps are hinted with their Git commands.
+  As long as this synchronization is pending, any further `sync` (and
+  `status`) re-hints its remaining next steps instead.
   For a worktree without a recorded parent branch, the branch of the
   master worktree is used as the parent branch. For the master worktree
   itself, its upstream branch (like `origin/master`) is fetched from
