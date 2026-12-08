@@ -23,6 +23,7 @@
 */
 
 /*  internal requirements  */
+import fs                  from "node:fs"
 import path                from "node:path"
 
 /*  external requirements  */
@@ -30,7 +31,7 @@ import { Command }         from "commander"
 
 /*  own requirements  */
 import {
-    gitOK, gitTTY
+    gitOK, gitTTY, exists
 } from "./vcs-util-base.js"
 import {
     findBasedir, worktreeDir, masterName, currentBranch, parentBranch
@@ -54,11 +55,21 @@ export const commandDiff = (program: Command) => {
             if (parent === branch)
                 throw new Error(`branch "${branch}" cannot be diffed against itself`)
 
-            /*  show unified diff of committed and uncommitted changes since the fork point
-                (with stdio inherited, so Git can apply its pager and colors)  */
-            const result = await gitTTY(dir, [ "diff", "--merge-base", parent ], "show the changes against the parent branch")
+            /*  mark untracked files as intent-to-add on a copy of the index only,
+                so they are included in the diff without touching the real index  */
+            const index  = path.resolve(dir, await gitOK(dir, [ "rev-parse", "--git-path", "index" ], "determine the path of the index"))
+            const tmp    = `${index}.vcs-diff.${process.pid}`
+            const result = await (async () => {
+                if (await exists(index))
+                    await fs.promises.copyFile(index, tmp)
+                await gitOK(dir, [ "add", "--intent-to-add", "--", ":/" ], "mark untracked files as intent-to-add in a temporary index", { GIT_INDEX_FILE: tmp })
+
+                /*  show summary and unified diff of committed, uncommitted, and untracked changes since
+                    the fork point (with stdio inherited, so Git can apply its pager and colors)  */
+                return gitTTY(dir, [ "diff", "--stat", "--patch", "--merge-base", parent ], "show the changes against the parent branch", { GIT_INDEX_FILE: tmp })
+            })().finally(() => fs.promises.rm(tmp, { force: true }))
             if (result.failed)
-                throw new Error(`command "git diff --merge-base ${parent}" failed`)
+                throw new Error(`command "git diff --stat --patch --merge-base ${parent}" failed`)
         })
 }
 
